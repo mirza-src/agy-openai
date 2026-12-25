@@ -26,6 +26,7 @@ func main() {
 
 	store := session.NewStore(cfg.StateDir)
 	runner := &agy.CLIRunner{Bin: cfg.AgyBin}
+	defer runner.Close()
 	handler := openai.NewHandler(cfg, store, runner)
 
 	srv := &http.Server{

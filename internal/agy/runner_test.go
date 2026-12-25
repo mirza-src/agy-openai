@@ -197,3 +197,60 @@ EOF`)
 		t.Fatalf("unexpected window[1]: %+v", windows[1])
 	}
 }
+
+func TestCLIRunnerWarmWorkerReuseAndEviction(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pids")
+	bin := writeFakeAgy(t, `echo "$$" >> "`+pidFile+`"
+printf '%s\n' '{"event":"init","conversation_id":"warm-1"}'
+while IFS= read -r line; do
+  printf '%s\n' '{"event":"step_update","step_update":{"text_delta":"ok"}}'
+  printf '%s\n' '{"event":"result","result":{"conversation_id":"warm-1","status":"SUCCESS","response":"ok"}}'
+done`)
+
+	runner := &CLIRunner{Bin: bin}
+	defer runner.Close()
+
+	// Turn 1 spawns a worker.
+	res1, err := runner.Run(context.Background(), RunOptions{
+		Prompt: "first",
+		Model:  "gemini-4-hydrogen",
+		Effort: "low",
+	}, nil)
+	if err != nil || res1.ConversationID != "warm-1" {
+		t.Fatalf("turn 1 failed: res=%+v err=%v", res1, err)
+	}
+
+	// Turn 2 with same conversation/model/effort reuses the same process.
+	res2, err := runner.Run(context.Background(), RunOptions{
+		Prompt:         "second",
+		ConversationID: "warm-1",
+		Model:          "gemini-4-hydrogen",
+		Effort:         "low",
+	}, nil)
+	if err != nil || res2.Response != "ok" {
+		t.Fatalf("turn 2 failed: res=%+v err=%v", res2, err)
+	}
+
+	// Turn 3 with a different effort evicts the old worker and spawns a new process.
+	res3, err := runner.Run(context.Background(), RunOptions{
+		Prompt:         "third",
+		ConversationID: "warm-1",
+		Model:          "gemini-4-hydrogen",
+		Effort:         "high",
+	}, nil)
+	if err != nil || res3.Response != "ok" {
+		t.Fatalf("turn 3 failed: res=%+v err=%v", res3, err)
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pidFile: %v", err)
+	}
+	pids := strings.Fields(string(raw))
+	if len(pids) != 2 {
+		t.Fatalf("expected 2 spawned processes (reuse on turn 2, respawn on effort change), got %d: %v", len(pids), pids)
+	}
+	if pids[0] == pids[1] {
+		t.Fatalf("expected different PID after effort change, got %v", pids)
+	}
+}

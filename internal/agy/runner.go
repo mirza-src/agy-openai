@@ -1,15 +1,12 @@
 package agy
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -64,9 +61,26 @@ type Runner interface {
 	Usage(ctx context.Context) ([]QuotaWindow, string, error)
 }
 
-// CLIRunner executes the local `agy` binary.
+// CLIRunner executes the local `agy` binary using persistent stream-json workers per conversation.
 type CLIRunner struct {
 	Bin string
+
+	poolOnce sync.Once
+	pool     *workerPool
+}
+
+func (r *CLIRunner) getPool() *workerPool {
+	r.poolOnce.Do(func() {
+		r.pool = newWorkerPool(defaultMaxWarmWorkers, defaultWorkerIdleTTL)
+	})
+	return r.pool
+}
+
+// Close terminates all pooled warm `agy` worker processes.
+func (r *CLIRunner) Close() {
+	if r.pool != nil {
+		r.pool.closeAll()
+	}
 }
 
 // BuildArgs constructs the CLI argument list for `agy -p`.
@@ -103,143 +117,63 @@ func BuildArgs(opts RunOptions) []string {
 	return args
 }
 
-// Run executes `agy` and streams NDJSON events until the terminal result event.
+// Run executes a turn via a persistent `agy --input-format stream-json` worker,
+// reusing warm processes across turns of the same conversation and config.
 func (r *CLIRunner) Run(ctx context.Context, opts RunOptions, onEvent func(StreamEvent)) (Result, error) {
 	bin := r.Bin
 	if bin == "" {
 		bin = "agy"
 	}
 
-	cmd := exec.CommandContext(ctx, bin, BuildArgs(opts)...)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
+	spec := workerSpec{
+		cwd:     opts.Cwd,
+		model:   opts.Model,
+		effort:  opts.Effort,
+		mode:    opts.Mode,
+		sandbox: opts.Sandbox,
 	}
+	pool := r.getPool()
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{}, fmt.Errorf("stdout pipe: %w", err)
-	}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		return Result{}, fmt.Errorf("start %s: %w", bin, err)
-	}
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-
-	var final *Result
-	var rawLines []string
-	var streamed strings.Builder
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		rawLines = append(rawLines, line)
-
-		var envelope struct {
-			Event      string `json:"event"`
-			Delta      string `json:"delta"`
-			Text       string `json:"text"`
-			StepUpdate *struct {
-				TextDelta string `json:"text_delta"`
-				Delta     string `json:"delta"`
-				Text      string `json:"text"`
-			} `json:"step_update"`
-			Result json.RawMessage `json:"result"`
-			// Flat fallback fields
-			ConversationID string `json:"conversation_id"`
-			Status         string `json:"status"`
-			Response       string `json:"response"`
-			Error          string `json:"error"`
-		}
-		if err := json.Unmarshal([]byte(line), &envelope); err != nil {
-			continue
-		}
-
-		switch envelope.Event {
-		case "result":
-			var res rawResult
-			if len(envelope.Result) > 0 && json.Unmarshal(envelope.Result, &res) == nil {
-				r := res.toResult()
-				final = &r
-			}
-		case "step_update":
-			delta := envelope.Delta
-			if delta == "" {
-				delta = envelope.Text
-			}
-			if delta == "" && envelope.StepUpdate != nil {
-				switch {
-				case envelope.StepUpdate.TextDelta != "":
-					delta = envelope.StepUpdate.TextDelta
-				case envelope.StepUpdate.Delta != "":
-					delta = envelope.StepUpdate.Delta
-				default:
-					delta = envelope.StepUpdate.Text
-				}
-			}
-			if delta != "" && onEvent != nil {
-				streamed.WriteString(delta)
-				onEvent(StreamEvent{Delta: delta})
-			}
-		default:
-			if envelope.Status != "" && envelope.ConversationID != "" {
-				final = &Result{
-					ConversationID: envelope.ConversationID,
-					Status:         envelope.Status,
-					Response:       envelope.Response,
-					Error:          envelope.Error,
-				}
+	for attempt := 0; attempt < 2; attempt++ {
+		var w *warmWorker
+		reused := false
+		if attempt == 0 && opts.ConversationID != "" {
+			if existing := pool.take(opts.ConversationID, spec); existing != nil {
+				w = existing
+				reused = true
 			}
 		}
-	}
-
-	if scanErr := scanner.Err(); scanErr != nil {
-		_ = cmd.Wait()
-		return Result{}, fmt.Errorf("read %s stdout: %w", bin, scanErr)
-	}
-
-	waitErr := cmd.Wait()
-	if waitErr != nil {
-		msg := strings.TrimSpace(stderrBuf.String())
-		if msg == "" && len(rawLines) > 0 {
-			msg = strings.Join(rawLines, "\n")
+		if w == nil {
+			started, err := startWarmWorker(bin, opts, spec)
+			if err != nil {
+				return Result{}, err
+			}
+			w = started
 		}
-		if msg == "" {
-			msg = waitErr.Error()
+
+		res, err := w.runTurn(ctx, opts.Prompt, opts.Timeout, onEvent)
+		if err != nil {
+			w.close()
+			// If a reused idle worker died before accepting input, retry once with a fresh worker.
+			if reused && attempt == 0 && ctx.Err() == nil && strings.Contains(err.Error(), "stdin:") {
+				continue
+			}
+			return res, err
 		}
-		return Result{}, errors.New(msg)
+
+		convID := res.ConversationID
+		if convID == "" {
+			convID = w.convID
+		}
+		if convID != "" && !w.dead {
+			pool.put(convID, w)
+		} else {
+			w.close()
+		}
+		return res, nil
 	}
 
-	if final == nil {
-		msg := strings.TrimSpace(stderrBuf.String())
-		if msg == "" {
-			msg = "agy completed without a result event"
-		}
-		return Result{}, errors.New(msg)
-	}
-
-	if final.Status != "SUCCESS" {
-		errMsg := final.Error
-		if errMsg == "" {
-			errMsg = final.Response
-		}
-		if errMsg == "" {
-			errMsg = fmt.Sprintf("agy status=%s", final.Status)
-		}
-		return *final, errors.New(errMsg)
-	}
-
-	// If no incremental deltas were emitted, emit the full response once.
-	if streamed.Len() == 0 && final.Response != "" && onEvent != nil {
-		onEvent(StreamEvent{Delta: final.Response})
-	}
-
-	return *final, nil
+	return Result{}, fmt.Errorf("failed to execute %s turn", bin)
 }
 
 // Models queries `agy models` and returns deduplicated base model identifiers.
