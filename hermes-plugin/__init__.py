@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Iterable, Optional
 
 from providers import register_provider
 from providers.base import ProviderProfile
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8089/v1"
 SUPPORTED_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+FALLBACK_MODELS = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+)
 
 
 def _resolve_base_url(base_url: Optional[str] = None) -> str:
@@ -43,6 +53,74 @@ def _parse_reset_at(value: Any) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _dedupe_models(items: Iterable[Any]) -> list[str]:
+    models: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        mid = str(item or "").strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            models.append(mid)
+    return models
+
+
+def _models_cache_path() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = Path(get_hermes_home())
+    except Exception:
+        raw = os.environ.get("HERMES_HOME", "").strip()
+        home = Path(os.path.expanduser(os.path.expandvars(raw))) if raw else Path.home() / ".hermes"
+    return home / "cache" / "agy_openai_models.json"
+
+
+def _load_cached_models() -> list[str] | None:
+    path = _models_cache_path()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    raw_models = payload.get("models") if isinstance(payload, dict) else payload
+    if not isinstance(raw_models, list):
+        return None
+    models = _dedupe_models(item for item in raw_models if isinstance(item, str))
+    return models or None
+
+
+def _save_cached_models(models: list[str]) -> None:
+    if not models:
+        return
+    path = _models_cache_path()
+    tmp_path: Optional[Path] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "models": list(models),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _fallback_catalog() -> list[str]:
+    try:
+        from hermes_cli.models_catalog_static import CuratedFallbackModels
+
+        return CuratedFallbackModels(FALLBACK_MODELS)
+    except Exception:
+        return list(FALLBACK_MODELS)
+
+
 def _fetch_models(base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: float = 8.0) -> list[str] | None:
     url = f"{_resolve_base_url(base_url)}/models"
     try:
@@ -52,20 +130,20 @@ def _fetch_models(base_url: Optional[str] = None, api_key: Optional[str] = None,
     rows = payload.get("data")
     if not isinstance(rows, list):
         return None
-    models: list[str] = []
-    seen: set[str] = set()
-    for row in rows:
-        if isinstance(row, dict):
-            mid = str(row.get("id") or "").strip()
-            if mid and mid not in seen:
-                seen.add(mid)
-                models.append(mid)
+    models = _dedupe_models(row.get("id") for row in rows if isinstance(row, dict))
     return models or None
 
 
 def _picker_catalog(force_refresh: bool = False) -> list[str]:
     del force_refresh
-    return _fetch_models() or []
+    live = _fetch_models()
+    if live:
+        _save_cached_models(live)
+        return live
+    cached = _load_cached_models()
+    if cached:
+        return cached
+    return _fallback_catalog()
 
 
 def _short_label(group: str, label: str) -> str:
@@ -216,6 +294,7 @@ register_provider(
         base_url=DEFAULT_BASE_URL,
         default_aux_model="",
         static_models=(),
+        fallback_models=FALLBACK_MODELS,
         setup_reasoning_efforts=lambda _model: SUPPORTED_REASONING_EFFORTS,
         picker_catalog=_picker_catalog,
     )
