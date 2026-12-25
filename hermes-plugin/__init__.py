@@ -13,6 +13,7 @@ from providers import register_provider
 from providers.base import ProviderProfile
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8089/v1"
+SUPPORTED_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 def _resolve_base_url(base_url: Optional[str] = None) -> str:
@@ -99,6 +100,26 @@ class AgyOpenAIProfile(ProviderProfile):
             timeout=timeout,
             default_headers=headers or None,
         )
+
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+        del model
+        return SUPPORTED_REASONING_EFFORTS
+
+    def build_api_kwargs_extras(
+        self,
+        *,
+        reasoning_config: dict | None = None,
+        **context: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        del context
+        if not isinstance(reasoning_config, dict):
+            return {}, {}
+        if reasoning_config.get("enabled") is False:
+            return {}, {"reasoning_effort": "none"}
+        effort = str(reasoning_config.get("effort") or "").strip().lower()
+        if not effort:
+            return {}, {}
+        return {}, {"reasoning_effort": effort}
 
     def fetch_models(
         self,
@@ -195,7 +216,7 @@ register_provider(
         base_url=DEFAULT_BASE_URL,
         default_aux_model="",
         static_models=(),
-        setup_reasoning_efforts=("low", "medium", "high", "xhigh", "max"),
+        setup_reasoning_efforts=lambda _model: SUPPORTED_REASONING_EFFORTS,
         picker_catalog=_picker_catalog,
     )
 )
