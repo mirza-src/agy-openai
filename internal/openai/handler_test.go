@@ -208,6 +208,21 @@ func TestChatCompletionsHeadersAndCwdSwitching(t *testing.T) {
 	if got.ConversationID != "explicit-conv" || !got.ContinueLast || got.Mode != "plan" || got.Effort != "high" {
 		t.Fatalf("unexpected header options: %+v", got)
 	}
+
+	// OpenAI reasoning_effort field maps to Effort when header is unset; "none" is ignored.
+	reqRE := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gemini-helium","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`))
+	recRE := httptest.NewRecorder()
+	h.ServeHTTP(recRE, reqRE)
+	if recRE.Code != http.StatusOK || runner.calls[3].Effort != "medium" {
+		t.Fatalf("expected reasoning_effort=medium, got status=%d effort=%q", recRE.Code, runner.calls[3].Effort)
+	}
+
+	reqNone := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gemini-helium","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`))
+	recNone := httptest.NewRecorder()
+	h.ServeHTTP(recNone, reqNone)
+	if recNone.Code != http.StatusOK || runner.calls[4].Effort != "" {
+		t.Fatalf("expected reasoning_effort=none to clear effort, got status=%d effort=%q", recNone.Code, runner.calls[4].Effort)
+	}
 }
 
 func TestChatCompletionsStreamingAndErrors(t *testing.T) {

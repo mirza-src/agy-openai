@@ -190,7 +190,11 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 
 	defaults := h.cfg.LoadDefaults()
 	model := firstNonEmpty(req.Model, defaults.Model, h.cfg.DefaultModel)
-	effort := firstNonEmpty(r.Header.Get("X-Agy-Effort"), defaults.Effort)
+	reqEffort := strings.TrimSpace(req.ReasoningEffort)
+	if strings.EqualFold(reqEffort, "none") {
+		reqEffort = ""
+	}
+	effort := firstNonEmpty(r.Header.Get("X-Agy-Effort"), reqEffort, defaults.Effort)
 	mode := firstNonEmpty(r.Header.Get("X-Agy-Mode"), defaults.Mode, h.cfg.Mode)
 	sandbox := h.cfg.Sandbox || mode == "sandbox"
 	continueLast := strings.EqualFold(r.Header.Get("X-Agy-Continue"), "true")

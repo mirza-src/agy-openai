@@ -7,11 +7,12 @@ import (
 
 // ChatCompletionRequest models an OpenAI /v1/chat/completions request.
 type ChatCompletionRequest struct {
-	Model         string         `json:"model"`
-	Messages      []ChatMessage  `json:"messages"`
-	Stream        bool           `json:"stream,omitempty"`
-	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
-	User          string         `json:"user,omitempty"`
+	Model           string         `json:"model"`
+	Messages        []ChatMessage  `json:"messages"`
+	Stream          bool           `json:"stream,omitempty"`
+	StreamOptions   *StreamOptions `json:"stream_options,omitempty"`
+	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
+	User            string         `json:"user,omitempty"`
 }
 
 // StreamOptions configures SSE streaming behavior.
