@@ -40,7 +40,13 @@ func (m *mockRunner) Run(_ context.Context, opts agy.RunOptions, onEvent func(ag
 }
 
 func (m *mockRunner) Models(_ context.Context) ([]string, error) {
-	return []string{"auto", "gemini-4-neon-medium"}, nil
+	return []string{"auto", "gemini-4-neon"}, nil
+}
+
+func (m *mockRunner) Usage(_ context.Context) ([]agy.QuotaWindow, string, error) {
+	return []agy.QuotaWindow{
+		{Group: "Gemini Models", Label: "Weekly Limit Remaining", RemainingPercent: 95, ResetAt: "2026-12-28T18:46:35Z"},
+	}, "Gemini Models\tWeekly Limit Remaining\t95%\t2026-12-28T18:46:35Z", nil
 }
 
 func TestChatCompletionsSessionPersistence(t *testing.T) {
@@ -315,5 +321,38 @@ func TestAuthMiddleware(t *testing.T) {
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec2.Code)
+	}
+}
+
+func TestUsageEndpointAndChatCommands(t *testing.T) {
+	runner := &mockRunner{}
+	h := NewHandler(config.Config{DefaultCwd: t.TempDir()}, session.NewStore(t.TempDir()), runner)
+
+	// GET /v1/usage returns structured quota windows.
+	req := httptest.NewRequest(http.MethodGet, "/v1/usage", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"remaining_percent":95`) {
+		t.Fatalf("unexpected /v1/usage response: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// /usage in chat completions responds directly without calling Run.
+	uReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"/usage"}]}`))
+	uRec := httptest.NewRecorder()
+	h.ServeHTTP(uRec, uReq)
+	if uRec.Code != http.StatusOK || !strings.Contains(uRec.Body.String(), "95% remaining") {
+		t.Fatalf("unexpected /usage chat response: %d %s", uRec.Code, uRec.Body.String())
+	}
+
+	// /models in chat completions responds directly without calling Run.
+	mReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"/models"}]}`))
+	mRec := httptest.NewRecorder()
+	h.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), "gemini-4-neon") {
+		t.Fatalf("unexpected /models chat response: %d %s", mRec.Code, mRec.Body.String())
+	}
+
+	if len(runner.calls) != 0 {
+		t.Fatalf("expected /usage and /models not to invoke Run, got %d calls", len(runner.calls))
 	}
 }

@@ -68,7 +68,8 @@ func TestCLIRunnerRunStreamJSON(t *testing.T) {
 	bin := writeFakeAgy(t, `cat <<'EOF'
 {"event":"step_update","delta":"Hello "}
 {"event":"step_update","text":"world"}
-{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"Hello world","usage":{"input_tokens":11,"output_tokens":7}}}
+{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"!"}}
+{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"Hello world!","usage":{"input_tokens":11,"output_tokens":7}}}
 EOF`)
 
 	var deltas []string
@@ -81,13 +82,13 @@ EOF`)
 	if err != nil {
 		t.Fatalf("Run error: %v", err)
 	}
-	if res.ConversationID != "conv-42" || res.Status != "SUCCESS" || res.Response != "Hello world" {
+	if res.ConversationID != "conv-42" || res.Status != "SUCCESS" || res.Response != "Hello world!" {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	if res.Usage != (Usage{PromptTokens: 11, CompletionTokens: 7, TotalTokens: 18}) {
 		t.Fatalf("unexpected usage: %+v", res.Usage)
 	}
-	if strings.Join(deltas, "") != "Hello world" {
+	if strings.Join(deltas, "") != "Hello world!" {
 		t.Fatalf("unexpected deltas: %v", deltas)
 	}
 }
@@ -144,8 +145,9 @@ func TestCLIRunnerModels(t *testing.T) {
 MODEL                   DESCRIPTION
 -----                   -----------
 auto                    Automatic selection
+gemini-4-neon-high      Gemini 4 Neon High
 gemini-4-neon-medium    Gemini 4 Neon Medium
-gemini-4-neon-medium    Duplicate row
+gemini-4-neon-low       Gemini 4 Neon Low
 claude-sonnet-4-6       Claude Sonnet 4.6
 EOF`)
 
@@ -153,7 +155,7 @@ EOF`)
 	if err != nil {
 		t.Fatalf("Models error: %v", err)
 	}
-	want := []string{"auto", "gemini-4-neon-medium", "claude-sonnet-4-6"}
+	want := []string{"auto", "gemini-4-neon", "claude-sonnet-4-6"}
 	if !slices.Equal(models, want) {
 		t.Fatalf("got %v, want %v", models, want)
 	}
@@ -166,5 +168,31 @@ EOF`)
 	}
 	if !slices.Equal(fallback, []string{"auto"}) {
 		t.Fatalf("got %v, want [auto]", fallback)
+	}
+}
+
+func TestCLIRunnerUsage(t *testing.T) {
+	bin := writeFakeAgy(t, `cat <<'EOF'
+Gemini Models	Weekly Limit Remaining	95%	2026-12-28T18:46:35Z
+Claude and GPT models	Five Hour Limit Remaining	100%	
+EOF`)
+
+	windows, raw, err := (&CLIRunner{Bin: bin}).Usage(context.Background())
+	if err != nil {
+		t.Fatalf("Usage error: %v", err)
+	}
+	if raw == "" || len(windows) != 2 {
+		t.Fatalf("expected 2 windows, got %d (raw=%q)", len(windows), raw)
+	}
+	if windows[0] != (QuotaWindow{
+		Group:            "Gemini Models",
+		Label:            "Weekly Limit Remaining",
+		RemainingPercent: 95,
+		ResetAt:          "2026-12-28T18:46:35Z",
+	}) {
+		t.Fatalf("unexpected window[0]: %+v", windows[0])
+	}
+	if windows[1].RemainingPercent != 100 || windows[1].ResetAt != "" {
+		t.Fatalf("unexpected window[1]: %+v", windows[1])
 	}
 }

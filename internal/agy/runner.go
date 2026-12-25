@@ -49,10 +49,19 @@ type StreamEvent struct {
 	Delta string
 }
 
+// QuotaWindow represents a single quota limit returned by `agy usage`.
+type QuotaWindow struct {
+	Group            string `json:"group"`
+	Label            string `json:"label"`
+	RemainingPercent int    `json:"remaining_percent"`
+	ResetAt          string `json:"reset_at,omitempty"`
+}
+
 // Runner abstracts `agy` CLI execution for testing.
 type Runner interface {
 	Run(ctx context.Context, opts RunOptions, onEvent func(StreamEvent)) (Result, error)
 	Models(ctx context.Context) ([]string, error)
+	Usage(ctx context.Context) ([]QuotaWindow, string, error)
 }
 
 // CLIRunner executes the local `agy` binary.
@@ -132,9 +141,14 @@ func (r *CLIRunner) Run(ctx context.Context, opts RunOptions, onEvent func(Strea
 		rawLines = append(rawLines, line)
 
 		var envelope struct {
-			Event  string          `json:"event"`
-			Delta  string          `json:"delta"`
-			Text   string          `json:"text"`
+			Event      string `json:"event"`
+			Delta      string `json:"delta"`
+			Text       string `json:"text"`
+			StepUpdate *struct {
+				TextDelta string `json:"text_delta"`
+				Delta     string `json:"delta"`
+				Text      string `json:"text"`
+			} `json:"step_update"`
 			Result json.RawMessage `json:"result"`
 			// Flat fallback fields
 			ConversationID string `json:"conversation_id"`
@@ -157,6 +171,16 @@ func (r *CLIRunner) Run(ctx context.Context, opts RunOptions, onEvent func(Strea
 			delta := envelope.Delta
 			if delta == "" {
 				delta = envelope.Text
+			}
+			if delta == "" && envelope.StepUpdate != nil {
+				switch {
+				case envelope.StepUpdate.TextDelta != "":
+					delta = envelope.StepUpdate.TextDelta
+				case envelope.StepUpdate.Delta != "":
+					delta = envelope.StepUpdate.Delta
+				default:
+					delta = envelope.StepUpdate.Text
+				}
 			}
 			if delta != "" && onEvent != nil {
 				streamed.WriteString(delta)
@@ -241,12 +265,56 @@ func (r *CLIRunner) Models(ctx context.Context) ([]string, error) {
 		if strings.HasPrefix(candidate, "-") || strings.EqualFold(candidate, "MODEL") || strings.EqualFold(candidate, "SLUG") {
 			continue
 		}
-		if !seen[candidate] {
-			seen[candidate] = true
-			models = append(models, candidate)
+		base := effortSuffixRe.ReplaceAllString(candidate, "")
+		if base == "" {
+			base = candidate
+		}
+		if !seen[base] {
+			seen[base] = true
+			models = append(models, base)
 		}
 	}
 	return models, nil
+}
+
+// Usage queries `agy usage` and returns parsed quota windows plus raw text.
+func (r *CLIRunner) Usage(ctx context.Context) ([]QuotaWindow, string, error) {
+	bin := r.Bin
+	if bin == "" {
+		bin = "agy"
+	}
+	cmd := exec.CommandContext(ctx, bin, "usage")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, "", fmt.Errorf("run %s usage: %w", bin, err)
+	}
+	raw := strings.TrimSpace(string(out))
+	var windows []QuotaWindow
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) < 3 {
+			continue
+		}
+		pctStr := strings.TrimSuffix(strings.TrimSpace(parts[2]), "%")
+		var pct int
+		if _, scanErr := fmt.Sscanf(pctStr, "%d", &pct); scanErr != nil {
+			continue
+		}
+		w := QuotaWindow{
+			Group:            strings.TrimSpace(parts[0]),
+			Label:            strings.TrimSpace(parts[1]),
+			RemainingPercent: pct,
+		}
+		if len(parts) >= 4 {
+			w.ResetAt = strings.TrimSpace(parts[3])
+		}
+		windows = append(windows, w)
+	}
+	return windows, raw, nil
 }
 
 type rawResult struct {

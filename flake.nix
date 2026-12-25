@@ -42,9 +42,26 @@
       );
     in
     {
-      overlays.default = final: _prev: {
+      overlays.default = final: prev: {
         agy-openai = final.callPackage ./nix/package.nix {
           inherit version;
+        };
+        agy-openai-hermes-plugin = final.stdenvNoCC.mkDerivation {
+          pname = "agy-openai-hermes-plugin";
+          inherit version;
+          src = "${self}/hermes-plugin";
+          dontBuild = true;
+          dontFixup = true;
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            cp -r . "$out/"
+            rm -rf "$out/__pycache__"
+            runHook postInstall
+          '';
+        };
+        hermes-plugins = (prev.hermes-plugins or { }) // {
+          agy-openai = final.agy-openai-hermes-plugin;
         };
       };
 
@@ -55,6 +72,7 @@
         in
         {
           inherit (pkgs) agy-openai;
+          hermes-plugin = pkgs.agy-openai-hermes-plugin;
           default = pkgs.agy-openai;
         }
       );

@@ -35,6 +35,7 @@ func NewHandler(cfg config.Config, store *session.Store, runner agy.Runner) *Han
 	}
 	h.mux.HandleFunc("/healthz", h.handleHealthz)
 	h.mux.HandleFunc("/v1/models", h.withAuth(h.handleModels))
+	h.mux.HandleFunc("/v1/usage", h.withAuth(h.handleUsage))
 	h.mux.HandleFunc("/v1/chat/completions", h.withAuth(h.handleChatCompletions))
 	return h
 }
@@ -96,6 +97,23 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error")
+		return
+	}
+	windows, raw, err := h.runner.Usage(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error(), "server_error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"object":  "usage",
+		"windows": windows,
+		"raw":     raw,
+	})
+}
+
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error")
@@ -145,6 +163,32 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if resetOnly {
 		_ = h.store.Delete(sKey)
 		h.respondDirect(w, req, "Started a new Antigravity session.")
+		return
+	}
+
+	switch trimmed {
+	case "/usage":
+		windows, raw, err := h.runner.Usage(r.Context())
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error(), "server_error")
+			return
+		}
+		h.respondDirect(w, req, formatUsageMarkdown(windows, raw))
+		return
+	case "/models":
+		ids, err := h.runner.Models(r.Context())
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error(), "server_error")
+			return
+		}
+		var b strings.Builder
+		b.WriteString("Available Antigravity models:\n")
+		for _, id := range ids {
+			b.WriteString("- `")
+			b.WriteString(id)
+			b.WriteString("`\n")
+		}
+		h.respondDirect(w, req, strings.TrimSpace(b.String()))
 		return
 	}
 
@@ -479,6 +523,25 @@ func writeError(w http.ResponseWriter, status int, msg, errType string) {
 			Type:    errType,
 		},
 	})
+}
+
+func formatUsageMarkdown(windows []agy.QuotaWindow, raw string) string {
+	if len(windows) == 0 {
+		if raw == "" {
+			return "No usage data returned by `agy usage`."
+		}
+		return raw
+	}
+	var b strings.Builder
+	b.WriteString("Antigravity quota:\n")
+	for _, w := range windows {
+		fmt.Fprintf(&b, "- **%s** — %s: %d%% remaining", w.Group, w.Label, w.RemainingPercent)
+		if w.ResetAt != "" {
+			fmt.Fprintf(&b, " (resets %s)", w.ResetAt)
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func firstNonEmpty(vals ...string) string {

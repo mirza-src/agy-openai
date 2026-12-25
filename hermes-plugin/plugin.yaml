@@ -1,0 +1,13 @@
+name: agy_openai
+kind: model-provider
+version: 0.1.0
+manifest_version: 2
+description: Antigravity (CLI) model-provider plugin backed by the local agy-openai server with native /usage quota reporting and effort-aware model selection.
+author: mirza
+license: MIT
+tags: [model-provider, antigravity, agy]
+requires_hermes: ">=1.0.0"
+platforms: []
+optional_env:
+  - AGY_OPENAI_URL
+  - AGY_OPENAI_API_KEY
