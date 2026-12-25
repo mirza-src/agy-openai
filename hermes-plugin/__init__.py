@@ -64,7 +64,7 @@ def _fetch_models(base_url: Optional[str] = None, api_key: Optional[str] = None,
 
 def _picker_catalog(force_refresh: bool = False) -> list[str]:
     del force_refresh
-    return _fetch_models() or ["auto"]
+    return _fetch_models() or []
 
 
 def _short_label(group: str, label: str) -> str:
@@ -193,8 +193,8 @@ register_provider(
         supports_model_listing=True,
         ambient_credentials=True,
         base_url=DEFAULT_BASE_URL,
-        default_aux_model="auto",
-        static_models=("auto",),
+        default_aux_model="",
+        static_models=(),
         setup_reasoning_efforts=("low", "medium", "high", "xhigh", "max"),
         picker_catalog=_picker_catalog,
     )

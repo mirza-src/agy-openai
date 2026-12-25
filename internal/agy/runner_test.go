@@ -144,10 +144,11 @@ func TestCLIRunnerModels(t *testing.T) {
 	bin := writeFakeAgy(t, `cat <<'EOF'
 MODEL                   DESCRIPTION
 -----                   -----------
-auto                    Automatic selection
 gemini-4-neon-high      Gemini 4 Neon High
 gemini-4-neon-medium    Gemini 4 Neon Medium
 gemini-4-neon-low       Gemini 4 Neon Low
+gemini-pro-orchestrator Orchestrator (Carbon)
+gemini-pro-orchestrator-neon Orchestrator (Neon)
 claude-sonnet-4-6       Claude Sonnet 4.6
 EOF`)
 
@@ -155,19 +156,19 @@ EOF`)
 	if err != nil {
 		t.Fatalf("Models error: %v", err)
 	}
-	want := []string{"auto", "gemini-4-neon", "claude-sonnet-4-6"}
+	want := []string{"gemini-4-neon", "claude-sonnet-4-6"}
 	if !slices.Equal(models, want) {
 		t.Fatalf("got %v, want %v", models, want)
 	}
 
-	// Failing binary still falls back to ["auto"].
+	// Failing binary returns an empty slice.
 	badBin := writeFakeAgy(t, `exit 1`)
 	fallback, err := (&CLIRunner{Bin: badBin}).Models(context.Background())
 	if err != nil {
 		t.Fatalf("Models fallback error: %v", err)
 	}
-	if !slices.Equal(fallback, []string{"auto"}) {
-		t.Fatalf("got %v, want [auto]", fallback)
+	if len(fallback) != 0 {
+		t.Fatalf("got %v, want []", fallback)
 	}
 }
 

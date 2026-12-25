@@ -242,7 +242,7 @@ func (r *CLIRunner) Run(ctx context.Context, opts RunOptions, onEvent func(Strea
 	return *final, nil
 }
 
-// Models queries `agy models` and extracts model identifiers, always including "auto".
+// Models queries `agy models` and returns deduplicated base model identifiers.
 func (r *CLIRunner) Models(ctx context.Context) ([]string, error) {
 	bin := r.Bin
 	if bin == "" {
@@ -250,8 +250,8 @@ func (r *CLIRunner) Models(ctx context.Context) ([]string, error) {
 	}
 	cmd := exec.CommandContext(ctx, bin, "models")
 	out, err := cmd.Output()
-	models := []string{"auto"}
-	seen := map[string]bool{"auto": true}
+	models := []string{}
+	seen := map[string]bool{}
 	if err != nil {
 		return models, nil
 	}
@@ -263,6 +263,9 @@ func (r *CLIRunner) Models(ctx context.Context) ([]string, error) {
 		}
 		candidate := fields[0]
 		if strings.HasPrefix(candidate, "-") || strings.EqualFold(candidate, "MODEL") || strings.EqualFold(candidate, "SLUG") {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(candidate), "gemini-pro-orchestrator") {
 			continue
 		}
 		base := effortSuffixRe.ReplaceAllString(candidate, "")
