@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mirza-src/agy-openai/internal/agy"
@@ -288,8 +289,9 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			{
 				Index: 0,
 				Message: ResponseMessage{
-					Role:    "assistant",
-					Content: res.Response,
+					Role:             "assistant",
+					Content:          res.Response,
+					ReasoningContent: res.Reasoning,
 				},
 				FinishReason: "stop",
 			},
@@ -301,6 +303,10 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		},
 	})
 }
+
+// sseKeepaliveInterval controls how often SSE keepalive comments are sent
+// during long silent stretches. Overridden in tests.
+var sseKeepaliveInterval = 15 * time.Second
 
 func (h *Handler) handleStreaming(
 	w http.ResponseWriter,
@@ -340,10 +346,37 @@ func (h *Handler) handleStreaming(
 	})
 	flusher.Flush()
 
+	var writeMu sync.Mutex
+	stopKeepalive := make(chan struct{})
+	doneKeepalive := make(chan struct{})
+	if sseKeepaliveInterval > 0 {
+		go func() {
+			defer close(doneKeepalive)
+			ticker := time.NewTicker(sseKeepaliveInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopKeepalive:
+					return
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+					writeMu.Lock()
+					_, _ = fmt.Fprint(w, ": keepalive\n\n")
+					flusher.Flush()
+					writeMu.Unlock()
+				}
+			}
+		}()
+	} else {
+		close(doneKeepalive)
+	}
+
 	res, err := h.runner.Run(r.Context(), opts, func(ev agy.StreamEvent) {
-		if ev.Delta == "" {
+		if ev.Delta == "" && ev.ReasoningDelta == "" {
 			return
 		}
+		writeMu.Lock()
 		writeSSE(w, ChatCompletionChunk{
 			ID:      id,
 			Object:  "chat.completion.chunk",
@@ -352,12 +385,18 @@ func (h *Handler) handleStreaming(
 			Choices: []ChunkChoice{
 				{
 					Index: 0,
-					Delta: ChunkDelta{Content: ev.Delta},
+					Delta: ChunkDelta{
+						Content:          ev.Delta,
+						ReasoningContent: ev.ReasoningDelta,
+					},
 				},
 			},
 		})
 		flusher.Flush()
+		writeMu.Unlock()
 	})
+	close(stopKeepalive)
+	<-doneKeepalive
 	if err != nil {
 		writeSSE(w, ErrorResponse{
 			Error: ErrorDetail{

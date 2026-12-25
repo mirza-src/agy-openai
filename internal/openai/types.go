@@ -73,8 +73,9 @@ type Choice struct {
 
 // ResponseMessage is the assistant message returned in a completion.
 type ResponseMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role             string `json:"role"`
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 
 // Usage reports token usage.
@@ -101,10 +102,11 @@ type ChunkChoice struct {
 	FinishReason *string    `json:"finish_reason"`
 }
 
-// ChunkDelta holds incremental role or content fields.
+// ChunkDelta holds incremental role, reasoning, or content fields.
 type ChunkDelta struct {
-	Role    string `json:"role,omitempty"`
-	Content string `json:"content,omitempty"`
+	Role             string `json:"role,omitempty"`
+	Content          string `json:"content,omitempty"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 
 // ModelsResponse models GET /v1/models.

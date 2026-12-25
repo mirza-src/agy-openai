@@ -37,13 +37,15 @@ type Result struct {
 	ConversationID string
 	Status         string
 	Response       string
+	Reasoning      string
 	Error          string
 	Usage          Usage
 }
 
 // StreamEvent represents an incremental event emitted during a run.
 type StreamEvent struct {
-	Delta string
+	Delta          string
+	ReasoningDelta string
 }
 
 // QuotaWindow represents a single quota limit returned by `agy usage`.

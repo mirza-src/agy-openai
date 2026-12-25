@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os/exec"
 	"strings"
 	"sync"
@@ -185,9 +186,15 @@ func (w *warmWorker) runTurn(ctx context.Context, prompt string, timeout time.Du
 		return Result{}, fmt.Errorf("write %s stdin: %w", w.bin, err)
 	}
 
+	start := time.Now()
+	log.Printf("agy turn start: conv=%s model=%s effort=%s mode=%s prompt_len=%d",
+		w.convID, w.spec.model, w.spec.effort, w.spec.mode, len(prompt))
+
 	var final *Result
 	var rawLines []string
+	var stepSummary []string
 	var streamed strings.Builder
+	var reasoning strings.Builder
 	sawEOF := true
 
 	for w.scanner.Scan() {
@@ -202,9 +209,19 @@ func (w *warmWorker) runTurn(ctx context.Context, prompt string, timeout time.Du
 			Delta      string `json:"delta"`
 			Text       string `json:"text"`
 			StepUpdate *struct {
-				TextDelta string `json:"text_delta"`
-				Delta     string `json:"delta"`
-				Text      string `json:"text"`
+				StepType        string  `json:"step_type"`
+				State           string  `json:"state"`
+				TextDelta       string  `json:"text_delta"`
+				Delta           string  `json:"delta"`
+				Text            string  `json:"text"`
+				ThinkingDelta   string  `json:"thinking_delta"`
+				ReasoningDelta  string  `json:"reasoning_delta"`
+				ToolName        string  `json:"tool_name"`
+				DurationSeconds float64 `json:"duration_seconds"`
+				ToolInfo        *struct {
+					Name       string         `json:"name"`
+					Parameters map[string]any `json:"parameters"`
+				} `json:"tool_info"`
 			} `json:"step_update"`
 			Result json.RawMessage `json:"result"`
 			// Flat fallback fields
@@ -230,6 +247,26 @@ func (w *warmWorker) runTurn(ctx context.Context, prompt string, timeout time.Du
 				sawEOF = false
 			}
 		case "step_update":
+			if envelope.StepUpdate != nil {
+				su := envelope.StepUpdate
+				if su.StepType != "" {
+					stepSummary = append(stepSummary, su.StepType+":"+su.State)
+				}
+				if rDelta := firstNonEmptyStr(su.ThinkingDelta, su.ReasoningDelta); rDelta != "" {
+					reasoning.WriteString(rDelta)
+					if onEvent != nil {
+						onEvent(StreamEvent{ReasoningDelta: rDelta})
+					}
+				}
+				if su.StepType == "tool" {
+					if line := formatToolStep(su.State, su.ToolName, su.DurationSeconds, su.ToolInfo); line != "" {
+						reasoning.WriteString(line)
+						if onEvent != nil {
+							onEvent(StreamEvent{ReasoningDelta: line})
+						}
+					}
+				}
+			}
 			delta := envelope.Delta
 			if delta == "" {
 				delta = envelope.Text
@@ -244,9 +281,11 @@ func (w *warmWorker) runTurn(ctx context.Context, prompt string, timeout time.Du
 					delta = envelope.StepUpdate.Text
 				}
 			}
-			if delta != "" && onEvent != nil {
+			if delta != "" {
 				streamed.WriteString(delta)
-				onEvent(StreamEvent{Delta: delta})
+				if onEvent != nil {
+					onEvent(StreamEvent{Delta: delta})
+				}
 			}
 		default:
 			if envelope.Status != "" && envelope.ConversationID != "" {
@@ -265,13 +304,17 @@ func (w *warmWorker) runTurn(ctx context.Context, prompt string, timeout time.Du
 		}
 	}
 
+	dur := time.Since(start).Round(time.Millisecond)
+
 	if turnCtx.Err() != nil {
 		w.close()
+		log.Printf("agy turn aborted: conv=%s dur=%s err=%v", w.convID, dur, turnCtx.Err())
 		return Result{}, turnCtx.Err()
 	}
 
 	if scanErr := w.scanner.Err(); scanErr != nil {
 		w.close()
+		log.Printf("agy turn scan error: conv=%s dur=%s err=%v", w.convID, dur, scanErr)
 		return Result{}, fmt.Errorf("read %s stdout: %w", w.bin, scanErr)
 	}
 
@@ -285,6 +328,7 @@ func (w *warmWorker) runTurn(ctx context.Context, prompt string, timeout time.Du
 			if msg == "" {
 				msg = w.closeErr.Error()
 			}
+			log.Printf("agy turn eof error: conv=%s dur=%s err=%q", w.convID, dur, truncateStr(msg, 300))
 			return Result{}, errors.New(msg)
 		}
 	}
@@ -295,8 +339,14 @@ func (w *warmWorker) runTurn(ctx context.Context, prompt string, timeout time.Du
 		if msg == "" {
 			msg = "agy completed without a result event"
 		}
+		log.Printf("agy turn missing result: conv=%s dur=%s lines=%d err=%q", w.convID, dur, len(rawLines), truncateStr(msg, 300))
 		return Result{}, errors.New(msg)
 	}
+
+	if final.ConversationID != "" {
+		w.convID = final.ConversationID
+	}
+	final.Reasoning = reasoning.String()
 
 	if final.Status != "SUCCESS" {
 		w.close()
@@ -307,17 +357,33 @@ func (w *warmWorker) runTurn(ctx context.Context, prompt string, timeout time.Du
 		if errMsg == "" {
 			errMsg = fmt.Sprintf("agy status=%s", final.Status)
 		}
+		log.Printf("agy turn failed: conv=%s status=%s dur=%s in=%d out=%d err=%q",
+			w.convID, final.Status, dur, final.Usage.PromptTokens, final.Usage.CompletionTokens, truncateStr(errMsg, 300))
 		return *final, errors.New(errMsg)
 	}
 
-	if final.ConversationID != "" {
-		w.convID = final.ConversationID
+	if streamed.Len() == 0 && strings.TrimSpace(final.Response) == "" {
+		lastLine := ""
+		if len(rawLines) > 0 {
+			lastLine = truncateStr(rawLines[len(rawLines)-1], 300)
+		}
+		log.Printf("agy turn empty SUCCESS: conv=%s dur=%s in=%d out=%d steps=%v reasoning_len=%d last_event=%q stderr=%q",
+			w.convID, dur, final.Usage.PromptTokens, final.Usage.CompletionTokens, stepSummary, reasoning.Len(), lastLine, truncateStr(strings.TrimSpace(w.stderr.String()), 200))
+		return *final, errors.New("agy returned empty response (status=SUCCESS)")
 	}
+
 	w.lastUsed = time.Now()
 
 	if streamed.Len() == 0 && final.Response != "" && onEvent != nil {
 		onEvent(StreamEvent{Delta: final.Response})
 	}
+
+	contentLen := streamed.Len()
+	if contentLen == 0 {
+		contentLen = len(final.Response)
+	}
+	log.Printf("agy turn done: conv=%s dur=%s in=%d out=%d content_len=%d reasoning_len=%d steps=%d",
+		w.convID, dur, final.Usage.PromptTokens, final.Usage.CompletionTokens, contentLen, reasoning.Len(), len(stepSummary))
 
 	return *final, nil
 }
@@ -420,5 +486,62 @@ func (p *workerPool) closeAll() {
 
 	for _, w := range toClose {
 		w.close()
+	}
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func truncateStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	if max <= 3 {
+		return s[:max]
+	}
+	return s[:max-3] + "..."
+}
+
+func formatToolStep(state, toolName string, durationSec float64, info *struct {
+	Name       string         `json:"name"`
+	Parameters map[string]any `json:"parameters"`
+}) string {
+	name := toolName
+	if name == "" && info != nil {
+		name = info.Name
+	}
+	if name == "" {
+		return ""
+	}
+	switch state {
+	case "ACTIVE":
+		summary := ""
+		if info != nil && len(info.Parameters) > 0 {
+			for _, k := range []string{"CommandLine", "Path", "AbsolutePath", "Query", "Url", "SearchPath", "TargetFile", "command", "path", "query", "url"} {
+				if v, ok := info.Parameters[k]; ok {
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+						summary = truncateStr(strings.TrimSpace(s), 80)
+						break
+					}
+				}
+			}
+		}
+		if summary != "" {
+			return fmt.Sprintf("→ %s: %s\n", name, summary)
+		}
+		return fmt.Sprintf("→ %s\n", name)
+	case "DONE":
+		if durationSec > 0 {
+			return fmt.Sprintf("✓ %s (%.1fs)\n", name, durationSec)
+		}
+		return fmt.Sprintf("✓ %s\n", name)
+	default:
+		return ""
 	}
 }

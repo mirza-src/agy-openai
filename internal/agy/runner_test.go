@@ -138,6 +138,47 @@ func TestCLIRunnerRunErrors(t *testing.T) {
 			t.Fatalf("expected missing result event error, got %v", err)
 		}
 	})
+
+	t.Run("empty success response", func(t *testing.T) {
+		bin := writeFakeAgy(t, `printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-empty","status":"SUCCESS","response":""}}'`)
+		_, err := (&CLIRunner{Bin: bin}).Run(context.Background(), RunOptions{Prompt: "hi"}, nil)
+		if err == nil || !strings.Contains(err.Error(), "empty response") {
+			t.Fatalf("expected empty response error, got %v", err)
+		}
+	})
+}
+
+func TestCLIRunnerToolStepReasoning(t *testing.T) {
+	bin := writeFakeAgy(t, `cat <<'EOF'
+{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"pwd"}}}}
+{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"run_command","duration_seconds":0.2}}
+{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"/home/mirza"}}
+{"event":"result","result":{"conversation_id":"conv-tool","status":"SUCCESS","response":"/home/mirza"}}
+EOF`)
+
+	var deltas []string
+	var reasoningDeltas []string
+	res, err := (&CLIRunner{Bin: bin}).Run(context.Background(), RunOptions{Prompt: "pwd"}, func(ev StreamEvent) {
+		if ev.Delta != "" {
+			deltas = append(deltas, ev.Delta)
+		}
+		if ev.ReasoningDelta != "" {
+			reasoningDeltas = append(reasoningDeltas, ev.ReasoningDelta)
+		}
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if strings.Join(deltas, "") != "/home/mirza" {
+		t.Fatalf("unexpected content deltas: %v", deltas)
+	}
+	gotReasoning := strings.Join(reasoningDeltas, "")
+	if !strings.Contains(gotReasoning, "→ run_command: pwd") || !strings.Contains(gotReasoning, "✓ run_command (0.2s)") {
+		t.Fatalf("unexpected reasoning deltas: %q", gotReasoning)
+	}
+	if res.Reasoning != gotReasoning {
+		t.Fatalf("expected Result.Reasoning %q, got %q", gotReasoning, res.Reasoning)
+	}
 }
 
 func TestCLIRunnerModels(t *testing.T) {

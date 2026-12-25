@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mirza-src/agy-openai/internal/agy"
 	"github.com/mirza-src/agy-openai/internal/config"
@@ -16,18 +17,26 @@ import (
 )
 
 type mockRunner struct {
-	calls  []agy.RunOptions
-	result agy.Result
-	err    error
-	deltas []string
+	calls           []agy.RunOptions
+	result          agy.Result
+	err             error
+	deltas          []string
+	reasoningDeltas []string
+	delay           time.Duration
 }
 
 func (m *mockRunner) Run(_ context.Context, opts agy.RunOptions, onEvent func(agy.StreamEvent)) (agy.Result, error) {
 	m.calls = append(m.calls, opts)
+	if m.delay > 0 {
+		time.Sleep(m.delay)
+	}
 	if m.err != nil {
 		return agy.Result{}, m.err
 	}
 	if onEvent != nil {
+		for _, rd := range m.reasoningDeltas {
+			onEvent(agy.StreamEvent{ReasoningDelta: rd})
+		}
 		if len(m.deltas) > 0 {
 			for _, d := range m.deltas {
 				onEvent(agy.StreamEvent{Delta: d})
@@ -235,11 +244,13 @@ func TestChatCompletionsStreamingAndErrors(t *testing.T) {
 	stateDir := t.TempDir()
 	cwd := t.TempDir()
 	runner := &mockRunner{
-		deltas: []string{"Hello ", "world"},
+		reasoningDeltas: []string{"→ run_command: pwd\n"},
+		deltas:          []string{"Hello ", "world"},
 		result: agy.Result{
 			ConversationID: "conv-stream",
 			Status:         "SUCCESS",
 			Response:       "Hello world",
+			Reasoning:      "→ run_command: pwd\n",
 			Usage:          agy.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
 		},
 	}
@@ -254,6 +265,9 @@ func TestChatCompletionsStreamingAndErrors(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 	out := rec.Body.String()
+	if !strings.Contains(out, `"reasoning_content":"→ run_command: pwd\n"`) {
+		t.Fatalf("missing streamed reasoning_content in %s", out)
+	}
 	if !strings.Contains(out, `"content":"Hello "`) || !strings.Contains(out, `"content":"world"`) {
 		t.Fatalf("missing streamed deltas in %s", out)
 	}
@@ -272,6 +286,37 @@ func TestChatCompletionsStreamingAndErrors(t *testing.T) {
 	hErr.ServeHTTP(recErr, reqErr)
 	if !strings.Contains(recErr.Body.String(), `"message":"runner failed"`) || !strings.Contains(recErr.Body.String(), "data: [DONE]") {
 		t.Fatalf("unexpected streaming error response: %s", recErr.Body.String())
+	}
+}
+
+func TestChatCompletionsStreamingKeepalive(t *testing.T) {
+	prev := sseKeepaliveInterval
+	sseKeepaliveInterval = 10 * time.Millisecond
+	defer func() { sseKeepaliveInterval = prev }()
+
+	runner := &mockRunner{
+		delay: 35 * time.Millisecond,
+		result: agy.Result{
+			ConversationID: "conv-keepalive",
+			Status:         "SUCCESS",
+			Response:       "done",
+		},
+	}
+	h := NewHandler(config.Config{DefaultCwd: t.TempDir()}, session.NewStore(t.TempDir()), runner)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"auto","stream":true,"messages":[{"role":"user","content":"slow"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, ": keepalive\n\n") {
+		t.Fatalf("expected SSE keepalive comment in stream output: %s", out)
+	}
+	if !strings.Contains(out, `"content":"done"`) {
+		t.Fatalf("missing final content in stream output: %s", out)
 	}
 }
 
